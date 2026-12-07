@@ -1,0 +1,6 @@
+{
+    "eip155:1/erc20:0x912CE59144191C1204E64559FE8253a0e49E6548": "ARB",
+    "eip155:1/erc721:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D": "NFT",
+    "eip155:1/erc20:0xNewToken": "NEW",
+    "eip155:1/erc20:0xOldToken": "OLD"
+}

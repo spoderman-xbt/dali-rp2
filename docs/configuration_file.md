@@ -26,6 +26,7 @@
   * [Coincheck Supplemental Section (CSV)](#coincheck-supplemental-section-csv)
   * [Ledger Section (CSV)](#ledger-section-csv)
   * [Pionex Section (CSV)](#pionex-section-csv)
+  * [Rotki Section (CSV)](#rotki-section-csv)
   * [Trezor Section (CSV)](#trezor-section-csv)
   * [Trezor Old Section (CSV)](#trezor-old-section-csv)
   * [Trezor V2 Section (CSV)](#trezor-v2-section-csv)
@@ -46,7 +47,7 @@
 
 The configuration file is in [INI format](https://en.wikipedia.org/wiki/INI_file) and it is used to initialize data loader and pair converter plugins and to configure DaLI's behavior. It contains a sequence of configuration sections, which are of the following types:
 * builtin sections: they configure general DaLI behavior (format of the output ODS file, hints on how to generate certain transactions, etc.);
-* data loader plugin sections: they select data loader plugins to run (e.g. Coinbase REST, Trezor CSV, etc.) and contain their initialization parameters;
+* data loader plugin sections: they select data loader plugins to run (e.g. Coinbase REST, Trezor CSV, Rotki CSV, etc.) and contain their initialization parameters;
 * pair converter plugin sections: they are optional and select pair converter plugins to use for filling missing spot price and converting foreign fiat to native fiat (e.g. USD for US, JPY for Japan, etc.).
 
 Look at [test_config.ini](../config/test_config.ini) for an example of a configuration file. For instructions on how to run the example read the [Running](../README.md#running) section of the README.md file.
@@ -250,6 +251,41 @@ Notes:
 * The `trades_csv_file` and `transfers_csv_file` must be extracted from the .zip that is downloadable from the app. How to export transaction history is detailed [here](https://www.pionex.com/blog/how-to-export-pionex-transaction-history-statement%E3%80%90app-version%E3%80%91/).<!-- markdown-link-check-enable-->
 * The `for-cointracker.csv` file is used as input to the `trades_csv_file` parameter.
 * The `deposit-withdraw.csv` file is used as the input to the`transfers_csv_file` parameter.
+
+### Rotki Section (CSV)
+This plugin is CSV-based and parses the history events CSV exported by [rotki](https://rotki.com/). It supports trades, buys, sells, income events, fees, deposits and withdrawals (including DeFi, borrow/repay and bridges). Initialize it as follows:
+<pre>
+[dali.plugin.input.csv.rotki <em>&lt;qualifiers&gt;</em>]
+account_holder = <em>&lt;account_holder&gt;</em>
+csv_file = <em>&lt;csv_file&gt;</em>
+native_fiat = <em>&lt;native_fiat&gt;</em>
+</pre>
+
+The following optional parameters are available:
+<pre>
+delimiter = <em>&lt;delimiter&gt;</em>
+date_format = <em>&lt;date_format&gt;</em>
+timezone = <em>&lt;timezone&gt;</em>
+fiat_currency = <em>&lt;fiat_currency&gt;</em>
+asset_map_file = <em>&lt;asset_map_file&gt;</em>
+account_map_file = <em>&lt;account_map_file&gt;</em>
+defi_mode = <em>&lt;synthetic|skip&gt;</em>
+on_unknown = <em>&lt;warn|error|skip&gt;</em>
+report_file = <em>&lt;report_file&gt;</em>
+pairing_window_hours = <em>&lt;pairing_window_hours&gt;</em>
+</pre>
+
+Notes:
+* The CSV file can be exported from rotki via [History Events] -> [Export CSV].
+* `delimiter` defaults to `,`; `date_format` is only needed if rotki uses a non-standard timestamp format.
+* `timezone` is applied to timestamps that do not contain an explicit timezone.
+* rotki records fiat values in the user's main currency. If `fiat_currency` is not set, the plugin infers it from the fiat leg of a trade and passes it to DaLI as the transaction `fiat_ticker`.
+* `asset_map_file` and `account_map_file` are optional JSON files mapping rotki asset identifiers / account labels to DaLI asset symbols / exchange names. The asset map is checked against `asset` first and then `asset_symbol`; the account map is checked against `location:location_label` first and then `location_label`.
+* `defi_mode` defaults to `synthetic`. In this mode protocol and staking deposits/withdrawals, bridges and token migrations are mapped to synthetic accounts (such as `Protocol:<counterparty>`); borrows are imported as buys and repays as sells because RP2 cannot represent debt. With `skip`, all of these events are not imported and are listed in the report file.
+* `on_unknown` defaults to `warn`: unmapped event types are imported as buys/sells/disposals based on their direction. Use `error` to abort or `skip` to ignore them.
+* `report_file` receives a human-readable report of skipped, unpaired and ambiguous events, one line per event, with the reason. This is useful to review import gaps.
+* `pairing_window_hours` defaults to 48 and controls how far apart the two legs of an intra transaction (deposit/withdrawal, bridge, exchange transfer) may be.
+* The plugin requires a complete export: if an outgoing DeFi/protocol or exchange movement has no matching earlier incoming movement, it is skipped to avoid negative RP2 balances. Add manual `IN` transactions for earlier history if needed.
 
 ### Trezor Section (CSV)
 This plugin is CSV-based and parses the original format of CSV files generated by Trezor Suite (try also the [Trezor V2 plugin](#trezor-v2-section-csv), if this doesn't work). Initialize it as follows:
