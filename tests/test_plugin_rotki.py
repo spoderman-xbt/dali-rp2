@@ -123,10 +123,10 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
     def test_load_counts_and_ordering(self) -> None:
         result: List[AbstractTransaction] = _load()
 
-        assert len(result) == 27
+        assert len(result) == 28
         assert sum(isinstance(transaction, InTransaction) for transaction in result) == 12
-        assert sum(isinstance(transaction, OutTransaction) for transaction in result) == 9
-        assert sum(isinstance(transaction, IntraTransaction) for transaction in result) == 6
+        assert sum(isinstance(transaction, OutTransaction) for transaction in result) == 8
+        assert sum(isinstance(transaction, IntraTransaction) for transaction in result) == 8
 
         timestamps: List[datetime] = [datetime.fromisoformat(transaction.timestamp.replace(" ", "T", 1)) for transaction in result]
         assert timestamps == sorted(timestamps)
@@ -250,13 +250,19 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         assert RP2Decimal(pair.crypto_sent) == RP2Decimal("1")
         assert RP2Decimal(pair.crypto_received) == RP2Decimal("0.995")
 
-    def test_unpaired_cex_deposit_is_skipped(self, tmp_path: Path) -> None:
+    def test_unpaired_cex_deposit_is_synthetic_intra(self, tmp_path: Path) -> None:
         report_file: Path = tmp_path / "report.txt"
         result: List[AbstractTransaction] = _load(report_file=str(report_file))
 
-        assert not any(isinstance(transaction, IntraTransaction) and transaction.asset == "BTC" for transaction in result)
+        deposit: IntraTransaction = _find(result, IntraTransaction, asset="BTC")
+        assert deposit.from_exchange == "External:Kraken Main"
+        assert deposit.to_exchange == "Kraken Main"
+        assert RP2Decimal(deposit.crypto_sent) == RP2Decimal("0.1")
+        assert RP2Decimal(deposit.crypto_received) == RP2Decimal("0.1")
+
         report: str = report_file.read_text(encoding="utf-8")
-        assert "unpaired incoming movement from an untracked account" in report
+        assert "unpaired incoming movement from an account that is not in the export" in report
+        assert "RP2 reports the missing source balance" in report
 
     def test_protocol_deposit_and_withdrawal(self) -> None:
         result: List[AbstractTransaction] = _load()
@@ -312,6 +318,191 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         assert RP2Decimal(transfer.crypto_sent) == RP2Decimal("600")
         assert RP2Decimal(transfer.crypto_received) == RP2Decimal("599.5")
         assert RP2Decimal(str(transfer.spot_price)) == RP2Decimal("1")
+
+    def test_cross_wallet_self_transfer(self) -> None:
+        result: List[AbstractTransaction] = _load()
+
+        transfer: IntraTransaction = _find(result, IntraTransaction, unique_id="39")
+        assert transfer.asset == "ETH"
+        assert transfer.from_exchange == "0xabc"
+        assert transfer.to_exchange == "0xdef"
+        assert RP2Decimal(transfer.crypto_sent) == RP2Decimal("1.001")
+        assert RP2Decimal(transfer.crypto_received) == RP2Decimal("1")
+        assert RP2Decimal(str(transfer.spot_price)) == RP2Decimal("3000")
+
+        # The transfer fee is embedded in the INTRA (sent - received), not
+        # emitted as a separate OUT transaction.
+        assert not any(transaction.unique_id == "40" for transaction in result)
+
+    def test_transaction_to_self_without_fee(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_self.csv"
+        _write_csv(
+            path,
+            [
+                _row(
+                    event_type="transaction to self",
+                    event_subtype="none",
+                    direction="neutral",
+                    amount="1",
+                    fiat_value="3000",
+                    group_identifier="g-selfloop",
+                    identifier="50",
+                )
+            ],
+        )
+
+        result: List[AbstractTransaction] = _plugin(csv_file=str(path)).load(US())
+
+        assert len(result) == 1
+        transfer: IntraTransaction = _find(result, IntraTransaction)
+        assert isinstance(transfer, IntraTransaction)
+        assert transfer.from_exchange == "0xabc"
+        assert transfer.to_exchange == "0xabc"
+        assert RP2Decimal(transfer.crypto_sent) == RP2Decimal("1")
+        assert RP2Decimal(transfer.crypto_received) == RP2Decimal("1")
+
+    def test_bitcoin_transfer_destination_from_notes(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_btc.csv"
+        headers: List[str] = BASE_HEADERS + ["auto_notes"]
+        _write_csv(
+            path,
+            [
+                _row(
+                    event_type="transfer",
+                    event_subtype="none",
+                    location="bitcoin",
+                    location_path="Blockchains > Bitcoin",
+                    location_label="bc1qsource",
+                    asset="BTC",
+                    asset_symbol="BTC",
+                    amount="0.05",
+                    fiat_value="2000",
+                    direction="neutral",
+                    group_identifier="g-btc-transfer",
+                    identifier="51",
+                    auto_notes="Transfer 0.05 BTC to bc1qdestination",
+                )
+            ],
+            headers=headers,
+        )
+
+        result: List[AbstractTransaction] = _plugin(csv_file=str(path)).load(US())
+
+        assert len(result) == 1
+        transfer: IntraTransaction = _find(result, IntraTransaction)
+        assert isinstance(transfer, IntraTransaction)
+        assert transfer.from_exchange == "bc1qsource"
+        assert transfer.to_exchange == "bc1qdestination"
+        assert RP2Decimal(transfer.crypto_sent) == RP2Decimal("0.05")
+        assert RP2Decimal(transfer.crypto_received) == RP2Decimal("0.05")
+
+    def test_bitcoin_transfer_without_destination_is_skipped(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_btc_missing.csv"
+        report_file: Path = tmp_path / "report.txt"
+        _write_csv(
+            path,
+            [
+                _row(
+                    event_type="transfer",
+                    event_subtype="none",
+                    location="bitcoin",
+                    location_path="Blockchains > Bitcoin",
+                    location_label="bc1qsource",
+                    asset="BTC",
+                    asset_symbol="BTC",
+                    amount="0.05",
+                    fiat_value="2000",
+                    direction="neutral",
+                    group_identifier="g-btc-missing",
+                    identifier="52",
+                )
+            ],
+        )
+
+        result: List[AbstractTransaction] = _plugin(csv_file=str(path), report_file=str(report_file)).load(US())
+
+        assert result == []
+        report: str = report_file.read_text(encoding="utf-8")
+        assert "self-transfer destination not found" in report
+
+    def test_multiple_self_transfers_share_one_fee(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_multi_self.csv"
+        headers: List[str] = BASE_HEADERS + ["address"]
+        common: Dict[str, str] = {
+            "event_type": "transfer",
+            "location": "ethereum",
+            "location_path": "Blockchains > Ethereum",
+            "location_label": "0xabc",
+            "asset": "ETH",
+            "asset_symbol": "ETH",
+            "group_identifier": "g-multi-self",
+        }
+        _write_csv(
+            path,
+            [
+                _row(
+                    event_subtype="none", direction="neutral", amount="0.5", fiat_value="1500", address="0xdef", sequence_index="0", identifier="60", **common
+                ),
+                _row(
+                    event_subtype="none", direction="neutral", amount="0.5", fiat_value="1500", address="0x123", sequence_index="1", identifier="61", **common
+                ),
+                _row(event_subtype="fee", direction="out", amount="0.001", fiat_value="3", sequence_index="2", identifier="62", extra_data="", **common),
+            ],
+            headers=headers,
+        )
+
+        result: List[AbstractTransaction] = _plugin(csv_file=str(path)).load(US())
+
+        transfers: List[IntraTransaction] = [transaction for transaction in result if isinstance(transaction, IntraTransaction)]
+        assert len(transfers) == 2
+        sent: RP2Decimal = sum((RP2Decimal(transaction.crypto_sent) for transaction in transfers), ZERO)
+        received: RP2Decimal = sum((RP2Decimal(transaction.crypto_received) for transaction in transfers), ZERO)
+        assert sent - received == RP2Decimal("0.001")
+
+    def test_protocol_withdrawal_without_deposit_is_synthetic_intra(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_protocol.csv"
+        headers: List[str] = BASE_HEADERS + ["counterparty"]
+        report_file: Path = tmp_path / "report.txt"
+        _write_csv(
+            path,
+            [
+                _row(
+                    event_type="withdrawal",
+                    event_subtype="withdraw from protocol",
+                    direction="in",
+                    asset="USDC",
+                    asset_symbol="USDC",
+                    amount="500",
+                    fiat_value="500",
+                    counterparty="aave",
+                    group_identifier="g-protocol-withdraw",
+                    identifier="70",
+                )
+            ],
+            headers=headers,
+        )
+
+        result: List[AbstractTransaction] = _plugin(csv_file=str(path), report_file=str(report_file)).load(US())
+
+        assert len(result) == 1
+        transfer: IntraTransaction = _find(result, IntraTransaction)
+        assert isinstance(transfer, IntraTransaction)
+        assert transfer.from_exchange == "Protocol:aave"
+        assert transfer.to_exchange == "0xabc"
+        report: str = report_file.read_text(encoding="utf-8")
+        assert "emitted as INTRA from the synthetic account" in report
+
+    def test_report_wallet_summary_and_name_warning(self, tmp_path: Path) -> None:
+        path: Path = tmp_path / "rotki_wallet.csv"
+        report_file: Path = tmp_path / "report.txt"
+        _write_csv(path, [_row(location_label="Kraken/Main")])
+
+        _plugin(csv_file=str(path), report_file=str(report_file)).load(US())
+
+        report: str = report_file.read_text(encoding="utf-8")
+        assert "Wallets (exchange/holder):" in report
+        assert "Kraken/Main/tester" in report
+        assert "Account name contains '/' or ','" in report
 
     def test_donation_loss_and_fee(self) -> None:
         result: List[AbstractTransaction] = _load()

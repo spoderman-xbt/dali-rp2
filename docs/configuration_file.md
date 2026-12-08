@@ -284,9 +284,12 @@ Notes:
 * Account names are taken directly from rotki: `location_label` is used verbatim, falling back to `location` when the label is empty. The same label on different chains or locations is therefore treated as the same DaLI account.
 * `defi_mode` defaults to `synthetic`. In this mode protocol and staking deposits/withdrawals, bridges and token migrations are mapped to synthetic accounts (such as `Protocol:<counterparty>`); borrows are imported as buys and repays as sells because RP2 cannot represent debt. With `skip`, all of these events are not imported and are listed in the report file.
 * `on_unknown` defaults to `warn`: unmapped event types are imported as buys/sells/disposals based on their direction. Use `error` to abort or `skip` to ignore them.
-* `report_file` receives a human-readable report of skipped, unpaired and ambiguous events, one line per event, with the reason. This is useful to review import gaps.
+* `report_file` receives a human-readable report of skipped, unpaired and ambiguous events, one line per event, with the reason. It also lists every emitted wallet as `<exchange>/<holder>` so the names can be copied into RP2's per-wallet configuration. This is useful to review import gaps.
 * `pairing_window_hours` defaults to 48 and controls how far apart the two legs of an intra transaction (deposit/withdrawal, bridge, exchange transfer) may be.
-* The plugin requires a complete export: if an outgoing DeFi/protocol or exchange movement has no matching earlier incoming movement, it is skipped to avoid negative RP2 balances. Add manual `IN` transactions for earlier history if needed.
+* Self-transfers are imported as `INTRA` transactions, which is what RP2's per-wallet accounting uses to move cost basis between wallets. The source account is `location_label`; the destination is the CSV `address` column, or, when that is empty (notably for Bitcoin), the destination parsed from the event's `auto_notes`/`user_notes` (rotki writes `Transfer <amount> <asset> to <address>`). `transaction to self` events become same-wallet `X -> X` transactions. A same-asset fee is added to `crypto_sent` (so RP2 treats the difference as the transfer fee); a fee in another asset is emitted as a separate fee transaction; a fiat fee is only reported. If no destination can be found, the event is skipped and listed in the report.
+* DaLI no longer rejects histories that would produce a negative balance. Unpaired incoming movements from an exchange, bridge or protocol account that is not part of the export become `INTRA` transactions from a synthetic account (such as `External:<account>`, `Bridge:<counterparty>`) and are listed in the report. RP2 reports the missing balance, which is the appropriate place for that validation: add earlier history or a manual `IN` transaction to fund the synthetic account.
+* Unpaired outgoing exchange/protocol movements become `INTRA` transactions to a synthetic account; unpaired plain on-chain sends are treated as disposals and unpaired plain on-chain receives as income.
+* Account names are used verbatim in RP2 wallet identifiers of the form `<exchange>/<holder>`. Avoid `/` and `,` in rotki account names: the report warns about them because they would break the wallet-order syntax below.
 
 #### Offline Usage
 DaLI falls back to its default pair converters (including the Coinbase Advanced plugin) when the configuration file contains no pair converter section. To run the rotki plugin without Internet access, select a converter explicitly:
@@ -300,6 +303,22 @@ historical_price_type = <em>&lt;historical_price_type&gt;</em>
 `ccxt_fiat_from_csv` only reads local forex files from `.dali_cache/forex/`, and it is not queried for crypto prices as long as `--read-spot-price-from-web` / `-s` is not passed. All spot prices then come from the fiat values in the rotki export.
 
 Because rotki reports fiat values in the export's main currency, an offline run also needs the native fiat to match that currency. Use a country whose currency matches, or run `dali_generic` with `CURRENCY_CODE` set to the rotki main currency, or provide local daily forex rates in `.dali_cache/forex/` (see [CCXT Fiat from CSV](#ccxt-fiat-from-csv)). Transactions without a fiat value in the export produce an `Unknown` spot price, which must be filled in manually before running RP2.
+
+#### Per-Wallet (US) Accounting
+RP2's per-wallet accounting (RP2 branch `add_tests_fix_wallet`, issue eprbell/rp2#135, PR eprbell/rp2#155) treats each RP2 `Account(<exchange>, <holder>)` as a wallet. Because this plugin uses the rotki account name as `exchange` and `account_holder` as `holder`, wallets appear as `<exchange>/<holder>` (for example `Kraken Main/Bob` or `0xabc/Bob`). The report file lists the emitted wallets so they can be copied into `general.exchanges`, `general.holders` and `unused_basis_allocation_wallet_order`.
+
+To enable the US per-wallet rules in RP2, add a `[country.us]` section to the generated `crypto_data.ini`. `timezone` is mandatory; when more than one wallet holds an asset at the 2025-01-01 switch, RP2 also requires `unused_basis_allocation_method` and `unused_basis_allocation_wallet_order` (a comma-separated list of `<exchange>/<holder>` entries). Per-asset overrides use keys such as `unused_basis_allocation_method.BTC`:
+
+<pre>
+[country.us]
+timezone = America/New_York
+unused_basis_allocation_method = fifo
+unused_basis_allocation_wallet_order = Kraken Main/Bob, 0xabc/Bob
+</pre>
+
+DaLI does not generate this section, but it preserves sections it does not own (including `[country.us]` and `[accounting_methods]`) when it regenerates `crypto_data.ini`, so the section survives subsequent runs. A malformed existing `crypto_data.ini` is logged and regenerated from scratch.
+
+Note that RP2 PR 155 supports only this global allocation rule (method plus wallet order). It does **not** import a separate file of specific lot-to-wallet allocations, and it does not support specific-unit allocation. A separate allocation file is therefore not consumed by DaLI or RP2; use it to derive the method and wallet order above, or keep it for your records.
 
 ### Trezor Section (CSV)
 This plugin is CSV-based and parses the original format of CSV files generated by Trezor Suite (try also the [Trezor V2 plugin](#trezor-v2-section-csv), if this doesn't work). Initialize it as follows:

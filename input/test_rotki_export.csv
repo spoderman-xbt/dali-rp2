@@ -37,7 +37,7 @@ timestamp,event_type,event_subtype,location,location_path,location_label,asset,a
 19/02/2024 12:00:00 UTC,informational,approve,ethereum,Blockchains > Ethereum,0xabc,ETH,ETH,0,0,36,evm event,g-approve,0,neutral,,,,0xapprove,,0xabc,
 20/02/2024 13:00:00 UTC,receive,none,external,External,,USD,USD,1000,1000,37,bank transaction event,g-bank,0,in,,,,,,,
 21/02/2024 14:00:00 UTC,mint,nft,ethereum,Blockchains > Ethereum,0xabc,eip155:1/erc721:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D,My NFT,1,200,38,evm event,g-nft,0,in,,,,0xnft,,0xabc,
-22/02/2024 15:00:00 UTC,transfer,none,ethereum,Blockchains > Ethereum,0xabc,ETH,ETH,1,3000,39,evm event,g-self,0,neutral,,,,0xself,,0xabc,
+22/02/2024 15:00:00 UTC,transfer,none,ethereum,Blockchains > Ethereum,0xabc,ETH,ETH,1,3000,39,evm event,g-self,0,neutral,,,,0xself,,0xdef,
 22/02/2024 15:00:00 UTC,transfer,fee,ethereum,Blockchains > Ethereum,0xabc,ETH,ETH,0.001,3,40,evm event,g-self,1,out,,,,0xself,,0xabc,
 28/01/2024 16:00:00 UTC,exchange transfer,spend,kraken,Exchanges > Kraken,Kraken Main,USDC,USDC,599.5,599.5,41,history event,g-xt,0,out,,,,,,,
 28/01/2024 16:00:00 UTC,exchange transfer,receive,ethereum,Blockchains > Ethereum,0xabc,USDC,USDC,599.5,599.5,42,history event,g-xt,1,in,,,,0xtransfer,,0xabc,

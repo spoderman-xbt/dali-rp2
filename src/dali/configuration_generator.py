@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from configparser import ConfigParser
+from configparser import Error as ConfigParserError
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
@@ -22,11 +23,41 @@ from dali.abstract_transaction import AbstractTransaction
 from dali.configuration import Keyword
 from dali.in_transaction import InTransaction
 from dali.intra_transaction import IntraTransaction
+from dali.logger import LOGGER
 from dali.out_transaction import OutTransaction
 
 _ASSETS: str = "assets"
 _EXCHANGES: str = "exchanges"
 _HOLDERS: str = "holders"
+_GENERAL: str = "general"
+
+
+def _owned_sections() -> Set[str]:
+    return {
+        _GENERAL,
+        Keyword.IN_HEADER.value,
+        Keyword.OUT_HEADER.value,
+        Keyword.INTRA_HEADER.value,
+    }
+
+
+def _read_preserved_sections(output_file_path: Path) -> Dict[str, Dict[str, str]]:
+    # DaLI does not own every section of crypto_data.ini: users add sections
+    # such as [country.us] and [accounting_methods] that must survive a
+    # regeneration. Read them before the file is overwritten.
+    if not output_file_path.exists():
+        return {}
+    parser = ConfigParser(interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment]
+    try:
+        with open(str(output_file_path), encoding="utf-8") as input_file:
+            parser.read_file(input_file)
+    except (ConfigParserError, OSError) as exc:
+        LOGGER.warning("Could not read existing configuration file %s (%s): regenerating it from scratch", output_file_path, exc)
+        return {}
+
+    owned_sections: Set[str] = _owned_sections()
+    return {section: dict(parser.items(section, raw=True)) for section in parser.sections() if section not in owned_sections}
 
 
 def generate_configuration_file(
@@ -46,10 +77,12 @@ def generate_configuration_file(
         raise RP2RuntimeError(f"Internal error: parameter transactions is not of type List: {repr(transactions)}")
 
     output_file_path: Path = Path(output_dir_path) / Path(f"{output_file_prefix}{output_file_name}")
+    preserved_sections: Dict[str, Dict[str, str]] = _read_preserved_sections(output_file_path)
     if Path(output_file_path).exists():
         output_file_path.unlink()
 
     ini_object = ConfigParser()
+    ini_object.optionxform = str  # type: ignore[assignment]
 
     assets: Set[str] = set()
     holders: Set[str] = set()
@@ -85,8 +118,13 @@ def generate_configuration_file(
         _EXCHANGES: ", ".join(exchanges),
     }
 
-    for section_name in [Keyword.IN_HEADER, Keyword.OUT_HEADER, Keyword.INTRA_HEADER]:
-        ini_object[section_name.value] = global_configuration[section_name.value]
+    for header_name in [Keyword.IN_HEADER, Keyword.OUT_HEADER, Keyword.INTRA_HEADER]:
+        ini_object[header_name.value] = global_configuration[header_name.value]
+
+    # Restore sections DaLI does not manage (e.g. [country.us],
+    # [accounting_methods]) so per-wallet/US accounting settings are not lost.
+    for section_name, section_values in preserved_sections.items():
+        ini_object[section_name] = section_values
 
     with open(str(output_file_path), "w", encoding="utf-8") as output_file:
         ini_object.write(output_file)

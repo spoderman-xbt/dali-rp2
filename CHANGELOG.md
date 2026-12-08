@@ -16,6 +16,10 @@
 
 ## 0.6.12
 * Added rotki CSV input plugin
+* rotki CSV: import self-transfers as INTRA transactions for RP2 per-wallet accounting, including Bitcoin destinations parsed from event notes
+* rotki CSV: emit unpaired incoming exchange/bridge/protocol movements as synthetic INTRA transactions and leave balance validation to RP2 instead of skipping them
+* rotki CSV: report emitted wallets and warn about account names that cannot be used in RP2's wallet-order syntax
+* Preserve user-owned sections such as [country.us] and [accounting_methods] when regenerating crypto_data.ini
 * Use latest version of backports-datetime-fromisoformat to avoid installation bug (#273)
 * Code refactoring and removal of obsolete plugins (#218, #266, #269)
 * Minor fixes (#254, #262, #267)

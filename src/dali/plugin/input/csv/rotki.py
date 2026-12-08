@@ -93,6 +93,12 @@ _NAIVE_DATE_FORMATS: Tuple[str, ...] = (
 _TIMEZONE_TOKEN_REGEX = re.compile(r"^[A-Za-z]{2,6}$")
 _NUMERIC_TIMEZONE_REGEX = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 
+# Rotki's Bitcoin decoder describes a transfer between two tracked addresses as
+# "Transfer <amount> <asset> to <address>". The CSV leaves the address column
+# empty for Bitcoin events, so the auto-generated note is the only source for
+# the destination.
+_TRANSFER_NOTE_REGEX = re.compile(r"^Transfer\s+\S+\s+\S+\s+to\s+(?P<address>\S+)\s*$")
+
 # A broad list of ISO 4217 codes. Rotki's main currency (and therefore the
 # fiat_value column) is always one of these. Stablecoins are deliberately not
 # included: they are crypto assets for RP2.
@@ -690,7 +696,7 @@ class _ReportEntry:
 class _RunContext:
     result: List[AbstractTransaction] = field(default_factory=list)
     pending: List[_PendingIntra] = field(default_factory=list)
-    synthetic_balance: Dict[Tuple[str, str], RP2Decimal] = field(default_factory=dict)
+    synthetic_funded: Set[Tuple[str, str]] = field(default_factory=set)
     report: List[_ReportEntry] = field(default_factory=list)
     rows: int = 0
     groups: int = 0
@@ -1117,7 +1123,7 @@ class InputPlugin(AbstractInputPlugin):
     # Group processing
     # ------------------------------------------------------------------
 
-    def _process_group(self, group: List[_RotkiEvent], context: _RunContext) -> None:
+    def _process_group(self, group: List[_RotkiEvent], context: _RunContext) -> None:  # pylint: disable=too-many-return-statements
         context.groups += 1
 
         fee_events: List[_RotkiEvent] = [event for event in group if self._category(event) == _Category.FEE]
@@ -1150,6 +1156,10 @@ class InputPlugin(AbstractInputPlugin):
             self._process_single(main_events[0], fee_events, context)
             return
 
+        if all(self._category(event) == _Category.SELF_TRANSFER for event in main_events):
+            self._process_self_transfers(main_events, fee_events, context)
+            return
+
         out_events: List[_RotkiEvent] = [event for event in main_events if self._category(event) in _OUT_CATEGORIES]
         in_events: List[_RotkiEvent] = [event for event in main_events if self._category(event) in _IN_CATEGORIES]
         neutral_events: List[_RotkiEvent] = [event for event in main_events if self._category(event) in {_Category.SELF_TRANSFER, _Category.INFORMATIONAL}]
@@ -1165,8 +1175,12 @@ class InputPlugin(AbstractInputPlugin):
                 self._emit_intra_group(out_events[0], in_events[0], fee_events, context)
             else:
                 self._process_swap(out_events, in_events, fee_events, context)
+            self_transfer_events: List[_RotkiEvent] = [event for event in neutral_events if self._category(event) == _Category.SELF_TRANSFER]
+            if self_transfer_events:
+                self._process_self_transfers(self_transfer_events, [], context)
             for event in neutral_events:
-                self._skip(event, "neutral event inside a multi-leg group", context)
+                if self._category(event) == _Category.INFORMATIONAL:
+                    self._skip(event, "informational event inside a multi-leg group", context)
             return
 
         # Multiple events in the same direction (or only neutral events).
@@ -1355,6 +1369,106 @@ class InputPlugin(AbstractInputPlugin):
         )
         self._emit_standalone_fees(other_fees, context)
 
+    def _self_transfer_destination(self, event: _RotkiEvent) -> Optional[str]:
+        if event.event_type == "transaction to self":
+            return self._resolve_exchange(event)
+
+        candidates: List[Any] = [event.address, event.extra_data.get("address"), event.extra_data.get("to_address")]
+        counterparty_addresses: Any = event.extra_data.get("counterparty_addresses")
+        if isinstance(counterparty_addresses, list):
+            candidates.extend(counterparty_addresses)
+        for value in candidates:
+            if value:
+                return str(value).strip()
+
+        # Bitcoin events don't populate the address column: the destination is
+        # only in the auto-generated note, e.g. "Transfer 0.1 BTC to bc1q...".
+        for note in (event.auto_notes, event.user_notes):
+            if not note:
+                continue
+            match = _TRANSFER_NOTE_REGEX.match(note.strip())
+            if match:
+                return match.group("address")
+        return None
+
+    def _process_self_transfers(
+        self,
+        events: List[_RotkiEvent],
+        fee_events: List[_RotkiEvent],
+        context: _RunContext,
+    ) -> None:
+        consumed_fees: Set[int] = set()
+        fees_by_source_asset: Dict[Tuple[str, str], List[Tuple[int, _RotkiEvent]]] = {}
+        for index, fee_event in enumerate(fee_events):
+            if self._is_fiat(fee_event):
+                context.report.append(self._report_entry(fee_event, "fiat fee on a self-transfer cannot be represented as an INTRA fee"))
+                consumed_fees.add(index)
+            else:
+                key = (self._resolve_exchange(fee_event), self._resolve_asset(fee_event))
+                fees_by_source_asset.setdefault(key, []).append((index, fee_event))
+
+        assigned_sources: Set[Tuple[str, str]] = set()
+        for event in sorted(events, key=lambda item: item.sequence_index):
+            if event.amount <= ZERO:
+                self._skip(event, "zero or negative amount", context)
+                continue
+            if self._is_fiat(event):
+                self._skip(event, "fiat event", context)
+                continue
+
+            asset: str = self._resolve_asset(event)
+            source: str = self._resolve_exchange(event)
+            destination: Optional[str] = self._self_transfer_destination(event)
+            if destination is None:
+                self._skip(
+                    event,
+                    "self-transfer destination not found in the address column or in the event notes; "
+                    "add the destination account to rotki or create a manual INTRA transaction",
+                    context,
+                )
+                continue
+
+            key = (source, asset)
+            fee: RP2Decimal = ZERO
+            source_fees: List[Tuple[int, _RotkiEvent]] = []
+            if key not in assigned_sources:
+                assigned_sources.add(key)
+                source_fees = [(index, fee_event) for index, fee_event in fees_by_source_asset.get(key, []) if fee_event.amount > ZERO]
+                fee = sum((fee_event.amount for _, fee_event in source_fees), ZERO)
+                for index, _ in source_fees:
+                    consumed_fees.add(index)
+
+            spot_price: str = self._spot_price(event.fiat_value, event.amount)
+            if fee > ZERO and spot_price == Keyword.UNKNOWN.value:
+                for _, fee_event in source_fees:
+                    fee_spot_price: str = self._spot_price(fee_event.fiat_value, fee_event.amount)
+                    if fee_spot_price != Keyword.UNKNOWN.value:
+                        spot_price = fee_spot_price
+                        break
+            if fee > ZERO and spot_price == Keyword.UNKNOWN.value:
+                # RP2 requires a spot price for a non-zero transfer fee. Emit the
+                # fee as a standalone disposal instead: it carries its own fiat value.
+                for _, fee_event in source_fees:
+                    self._emit_fee(fee_event, self._resolve_asset(fee_event), fee_event.amount, fee_event.fiat_value, context)
+                fee = ZERO
+                context.report.append(self._report_entry(event, "self-transfer fee has no spot price; emitted the fee as a standalone disposal instead"))
+
+            self._emit_intra(
+                event,
+                context,
+                from_exchange=source,
+                to_exchange=destination,
+                crypto_sent=event.amount + fee,
+                crypto_received=event.amount,
+                spot_price=spot_price,
+                notes=self._notes(event, "rotki self-transfer"),
+                unique_id=self._unique_id(event),
+            )
+
+        for index, fee_event in enumerate(fee_events):
+            if index not in consumed_fees:
+                self._emit_standalone_fees([fee_event], context)
+
     def _process_single(  # pylint: disable=too-many-return-statements
         self,
         event: _RotkiEvent,
@@ -1377,8 +1491,12 @@ class InputPlugin(AbstractInputPlugin):
             self._emit_standalone_fees(fee_events, context)
             return
 
-        if category in {_Category.INFORMATIONAL, _Category.SELF_TRANSFER}:
-            self._skip(event, "informational or self-transfer event", context)
+        if category == _Category.SELF_TRANSFER:
+            self._process_self_transfers([event], fee_events, context)
+            return
+
+        if category == _Category.INFORMATIONAL:
+            self._skip(event, "informational event", context)
             self._emit_standalone_fees(fee_events, context)
             return
 
@@ -1706,15 +1824,30 @@ class InputPlugin(AbstractInputPlugin):
                 )
         else:
             if item.kind in {_PENDING_KIND_CEX, _PENDING_KIND_BRIDGE, _PENDING_KIND_MIGRATE}:
-                # RP2 enforces non-negative account balances, so an incoming
-                # movement from an account that is not part of the export cannot
-                # be represented as an INTRA transaction. Emitting it as income
-                # would overstate taxable income, so skip it and tell the user.
-                self._skip(
+                if item.kind == _PENDING_KIND_BRIDGE:
+                    from_exchange: str = self._synthetic_name("Bridge", item.event)
+                elif item.kind == _PENDING_KIND_MIGRATE:
+                    from_exchange = self._synthetic_name("Migration", item.event)
+                else:
+                    from_exchange = self._synthetic_name("External", item.event)
+                context.report.append(
+                    self._report_entry(
+                        item.event,
+                        "unpaired incoming movement from an account that is not in the export; emitted as INTRA from "
+                        f"synthetic account '{from_exchange}'. RP2 reports the missing source balance: add earlier history "
+                        "or a manual IN transaction to fund it.",
+                    )
+                )
+                self._emit_intra(
                     item.event,
-                    "unpaired incoming movement from an untracked account: add the source account to the rotki export "
-                    "or create a manual IN transaction (skipped to avoid a negative RP2 balance)",
                     context,
+                    from_exchange=from_exchange,
+                    to_exchange=item.exchange,
+                    crypto_sent=item.amount + item.fee,
+                    crypto_received=item.amount,
+                    spot_price=item.spot_price,
+                    notes=item.notes,
+                    unique_id=self._intra_unique_id(item.event),
                 )
                 return
             # A plain on-chain receive with no matching send is income.
@@ -1747,29 +1880,26 @@ class InputPlugin(AbstractInputPlugin):
         spot_price: str = self._spot_price(event.fiat_value, event.amount)
         notes: Optional[str] = self._notes(event, f"rotki {category.name.lower().replace('_', ' ')}")
         balance_key: Tuple[str, str] = (synthetic_account, asset)
-        available: RP2Decimal = context.synthetic_balance.get(balance_key, ZERO)
 
         if category in {_Category.PROTOCOL_DEPOSIT, _Category.STAKE_DEPOSIT, _Category.BRIDGE_OUT, _Category.MIGRATE_OUT}:
             from_exchange: str = account
             to_exchange: str = synthetic_account
             crypto_sent: Any = event.amount + crypto_fee
             crypto_received: Any = event.amount
-            context.synthetic_balance[balance_key] = available + event.amount
+            context.synthetic_funded.add(balance_key)
         else:
-            outgoing_amount: RP2Decimal = event.amount + crypto_fee
-            if available < outgoing_amount:
-                self._skip(
-                    event,
-                    f"no matching {prefix.lower()} deposit/outflow of {outgoing_amount} {asset} was found earlier in the export; "
-                    "skipped to avoid a negative RP2 balance (include earlier history or add a manual IN transaction)",
-                    context,
+            if balance_key not in context.synthetic_funded:
+                context.report.append(
+                    self._report_entry(
+                        event,
+                        f"no earlier {prefix.lower()} deposit/outflow of {asset} was found in the export; emitted as INTRA "
+                        "from the synthetic account and left to RP2 to report the missing balance",
+                    )
                 )
-                return
             from_exchange = synthetic_account
             to_exchange = account
-            crypto_sent = outgoing_amount
+            crypto_sent = event.amount + crypto_fee
             crypto_received = event.amount
-            context.synthetic_balance[balance_key] = available - outgoing_amount
 
         self._emit_intra(
             event,
@@ -2018,6 +2148,17 @@ class InputPlugin(AbstractInputPlugin):
         context.report.append(self._report_entry(event, reason))
         self.__logger.debug("Skipping rotki event (%s): %s", reason, event.raw_data)
 
+    @staticmethod
+    def _wallet_pairs(context: _RunContext) -> List[Tuple[str, str]]:
+        wallets: Set[Tuple[str, str]] = set()
+        for transaction in context.result:
+            if isinstance(transaction, IntraTransaction):
+                wallets.add((transaction.from_exchange, transaction.from_holder))
+                wallets.add((transaction.to_exchange, transaction.to_holder))
+            elif isinstance(transaction, (InTransaction, OutTransaction)):
+                wallets.add((transaction.exchange, transaction.holder))
+        return sorted(wallets)
+
     def _write_report(self, context: _RunContext) -> None:
         lines: List[str] = [
             "Rotki CSV import report",
@@ -2037,6 +2178,29 @@ class InputPlugin(AbstractInputPlugin):
                 lines.append(
                     f"  {entry.timestamp} | {entry.event_type}/{entry.event_subtype} | " f"{entry.asset} {entry.amount} | group {entry.group} | {entry.reason}"
                 )
+
+        wallets: List[Tuple[str, str]] = self._wallet_pairs(context)
+        lines.extend(["", "Wallets (exchange/holder):"])
+        if wallets:
+            lines.extend(f"  {exchange}/{holder}" for exchange, holder in wallets)
+        else:
+            lines.append("  (none)")
+
+        invalid_names: Set[str] = set()
+        for exchange, holder in wallets:
+            for value in (exchange, holder):
+                if "/" in value or "," in value:
+                    invalid_names.add(value)
+        if invalid_names:
+            lines.extend(["", "Warnings:"])
+            for value in sorted(invalid_names):
+                lines.append(f"  Account name contains '/' or ',': {value!r}. Rename it in rotki before using it in " "unused_basis_allocation_wallet_order.")
+            for value in sorted(invalid_names):
+                self.__logger.warning(
+                    "Rotki account name contains '/' or ',': %s. Rename it in rotki before using it in unused_basis_allocation_wallet_order.",
+                    value,
+                )
+
         report_text: str = "\n".join(lines) + "\n"
 
         if self.__report_file is not None:
