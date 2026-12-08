@@ -32,8 +32,7 @@ from dali.out_transaction import OutTransaction
 from dali.plugin.input.csv.rotki import InputPlugin
 
 CSV_FILE: str = "input/test_rotki_export.csv"
-ASSET_MAP_FILE: str = "input/test_rotki_asset_map.json"
-ACCOUNT_MAP_FILE: str = "input/test_rotki_account_map.json"
+ASSET_MAP_FILE: str = "input/rotki_asset_map.json"
 
 BASE_HEADERS: List[str] = [
     "timestamp",
@@ -62,7 +61,6 @@ def _plugin(**kwargs: Any) -> InputPlugin:
         "native_fiat": "USD",
         "timezone": "UTC",
         "asset_map_file": ASSET_MAP_FILE,
-        "account_map_file": ACCOUNT_MAP_FILE,
     }
     parameters.update(kwargs)
     return InputPlugin(**parameters)
@@ -138,7 +136,7 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
             _load(),
             InTransaction,
             asset="ETH",
-            exchange="Kraken",
+            exchange="Kraken Main",
             transaction_type=Keyword.BUY.value.capitalize(),
         )
 
@@ -159,7 +157,7 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
             transaction_type=Keyword.SELL.value.capitalize(),
         )
 
-        assert transaction.exchange == "Kraken"
+        assert transaction.exchange == "Kraken Main"
         assert transaction.timestamp == "2024-02-02 11:00:00+0000"
         assert RP2Decimal(transaction.crypto_out_no_fee) == RP2Decimal("0.5")
         assert RP2Decimal(transaction.crypto_fee) == ZERO
@@ -176,7 +174,7 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
             OutTransaction,
             asset="ETH",
             transaction_type=Keyword.SELL.value.capitalize(),
-            exchange="Ethereum: 0xabc",
+            exchange="0xabc",
             timestamp="2024-02-03 12:00:00+0000",
         )
         dai_buy: InTransaction = _find(
@@ -184,7 +182,7 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
             InTransaction,
             asset="DAI",
             transaction_type=Keyword.BUY.value.capitalize(),
-            exchange="Ethereum: 0xabc",
+            exchange="0xabc",
             timestamp="2024-02-03 12:00:00+0000",
         )
 
@@ -233,7 +231,7 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         )
 
         assert transaction.asset == "ETH"
-        assert transaction.exchange == "Ethereum: 0xdef"
+        assert transaction.exchange == "0xdef"
         assert transaction.transaction_type == Keyword.INCOME.value.capitalize()
         assert "unpaired receive treated as income" in str(transaction.notes)
 
@@ -242,8 +240,8 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
 
         fund: IntraTransaction = _find(result, IntraTransaction, unique_id="fund")
         assert fund.asset == "ETH"
-        assert fund.from_exchange == "Kraken"
-        assert fund.to_exchange == "Ethereum: 0xabc"
+        assert fund.from_exchange == "Kraken Main"
+        assert fund.to_exchange == "0xabc"
         assert RP2Decimal(fund.crypto_sent) == RP2Decimal("2")
         assert RP2Decimal(fund.crypto_received) == RP2Decimal("1.995")
         assert RP2Decimal(str(fund.spot_price)) == RP2Decimal("3000")
@@ -265,14 +263,14 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
 
         deposit: IntraTransaction = _find(result, IntraTransaction, unique_id="aave1")
         assert deposit.asset == "USDC"
-        assert deposit.from_exchange == "Ethereum: 0xabc"
+        assert deposit.from_exchange == "0xabc"
         assert deposit.to_exchange == "Protocol:aave"
         assert RP2Decimal(deposit.crypto_sent) == RP2Decimal("500")
         assert RP2Decimal(deposit.crypto_received) == RP2Decimal("500")
 
         withdrawal: IntraTransaction = _find(result, IntraTransaction, unique_id="aave2")
         assert withdrawal.from_exchange == "Protocol:aave"
-        assert withdrawal.to_exchange == "Ethereum: 0xabc"
+        assert withdrawal.to_exchange == "0xabc"
         assert RP2Decimal(withdrawal.crypto_sent) == RP2Decimal("500")
         assert RP2Decimal(withdrawal.crypto_received) == RP2Decimal("500")
 
@@ -295,8 +293,8 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         transaction: IntraTransaction = _find(_load(), IntraTransaction, unique_id="bridge")
 
         assert transaction.asset == "ETH"
-        assert transaction.from_exchange == "Ethereum: 0xabc"
-        assert transaction.to_exchange == "Optimism: 0xabc"
+        assert transaction.from_exchange == "0xabc"
+        assert transaction.to_exchange == "0xabc"
         assert RP2Decimal(transaction.crypto_sent) == RP2Decimal("0.1")
         assert RP2Decimal(transaction.crypto_received) == RP2Decimal("0.1")
 
@@ -305,12 +303,12 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         transfers: List[IntraTransaction] = [
             transaction
             for transaction in result
-            if isinstance(transaction, IntraTransaction) and transaction.asset == "USDC" and transaction.from_exchange == "Kraken"
+            if isinstance(transaction, IntraTransaction) and transaction.asset == "USDC" and transaction.from_exchange == "Kraken Main"
         ]
 
         assert len(transfers) == 1
         transfer: IntraTransaction = transfers[0]
-        assert transfer.to_exchange == "Ethereum: 0xabc"
+        assert transfer.to_exchange == "0xabc"
         assert RP2Decimal(transfer.crypto_sent) == RP2Decimal("600")
         assert RP2Decimal(transfer.crypto_received) == RP2Decimal("599.5")
         assert RP2Decimal(str(transfer.spot_price)) == RP2Decimal("1")
@@ -349,28 +347,24 @@ class TestRotkiCsv:  # pylint: disable=too-many-public-methods
         assert RP2Decimal(new_buy.crypto_in) == RP2Decimal("100")
         assert RP2Decimal(str(new_buy.spot_price)) == RP2Decimal("1")
 
-    def test_asset_and_account_maps(self) -> None:
+    def test_asset_map_and_account_names(self) -> None:
         result: List[AbstractTransaction] = _load()
 
         # The EVM identifier is mapped to the ARB symbol by the asset map.
         assert any(transaction.asset == "ARB" for transaction in result)
         assert not any(transaction.asset.startswith("eip155:") for transaction in result)
 
-        # The Kraken account label is mapped to a friendly exchange name.
-        kraken_transactions = [transaction for transaction in result if getattr(transaction, "exchange", None) == "Kraken"]
-        assert kraken_transactions
-
-        # Without an account map, on-chain accounts are qualified with their chain.
-        result_without_account_map: List[AbstractTransaction] = _load(account_map_file=None)
+        # rotki account labels are used verbatim.
+        assert any(getattr(transaction, "exchange", None) == "Kraken Main" for transaction in result)
         eth_sell: OutTransaction = _find(
-            result_without_account_map,
+            result,
             OutTransaction,
             asset="ETH",
             transaction_type=Keyword.SELL.value.capitalize(),
-            exchange="Ethereum: 0xabc",
+            exchange="0xabc",
             timestamp="2024-02-03 12:00:00+0000",
         )
-        assert eth_sell.exchange == "Ethereum: 0xabc"
+        assert eth_sell.exchange == "0xabc"
 
     def test_report_file(self, tmp_path: Path) -> None:
         report_file: Path = tmp_path / "rotki_report.txt"

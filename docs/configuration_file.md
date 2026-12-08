@@ -269,7 +269,6 @@ date_format = <em>&lt;date_format&gt;</em>
 timezone = <em>&lt;timezone&gt;</em>
 fiat_currency = <em>&lt;fiat_currency&gt;</em>
 asset_map_file = <em>&lt;asset_map_file&gt;</em>
-account_map_file = <em>&lt;account_map_file&gt;</em>
 defi_mode = <em>&lt;synthetic|skip&gt;</em>
 on_unknown = <em>&lt;warn|error|skip&gt;</em>
 report_file = <em>&lt;report_file&gt;</em>
@@ -281,7 +280,8 @@ Notes:
 * `delimiter` defaults to `,`; `date_format` is only needed if rotki uses a non-standard timestamp format.
 * `timezone` is applied to timestamps that do not contain an explicit timezone.
 * rotki records fiat values in the user's main currency. If `fiat_currency` is not set, the plugin infers it from the fiat leg of a trade and passes it to DaLI as the transaction `fiat_ticker`.
-* `asset_map_file` and `account_map_file` are optional JSON files mapping rotki asset identifiers / account labels to DaLI asset symbols / exchange names. The asset map is checked against `asset` first and then `asset_symbol`; the account map is checked against `location:location_label` first and then `location_label`. Example maps are available in [rotki_asset_map.json](../input/rotki_asset_map.json) and [rotki_account_map.json](../input/rotki_account_map.json); use them as templates and replace the keys with the identifiers and labels from your own export.
+* `asset_map_file` is an optional JSON file mapping rotki asset identifiers to DaLI asset symbols. The plugin uses the CSV's `asset_symbol` by default and only consults the map to override a symbol: the map is checked against `asset` first and then `asset_symbol`. The bundled [rotki_asset_map.json](../input/rotki_asset_map.json) is a small override map, not a complete list of rotki assets.
+* Account names are taken directly from rotki: `location_label` is used verbatim, falling back to `location` when the label is empty. The same label on different chains or locations is therefore treated as the same DaLI account.
 * `defi_mode` defaults to `synthetic`. In this mode protocol and staking deposits/withdrawals, bridges and token migrations are mapped to synthetic accounts (such as `Protocol:<counterparty>`); borrows are imported as buys and repays as sells because RP2 cannot represent debt. With `skip`, all of these events are not imported and are listed in the report file.
 * `on_unknown` defaults to `warn`: unmapped event types are imported as buys/sells/disposals based on their direction. Use `error` to abort or `skip` to ignore them.
 * `report_file` receives a human-readable report of skipped, unpaired and ambiguous events, one line per event, with the reason. This is useful to review import gaps.

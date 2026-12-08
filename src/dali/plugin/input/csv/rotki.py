@@ -649,6 +649,7 @@ class _PendingIntra:
     amount: RP2Decimal
     fee: RP2Decimal
     exchange: str
+    location: str
     holder: str
     spot_price: str
     notes: Optional[str]
@@ -716,7 +717,6 @@ class InputPlugin(AbstractInputPlugin):
         timezone: Optional[str] = None,
         fiat_currency: Optional[str] = None,
         asset_map_file: Optional[str] = None,
-        account_map_file: Optional[str] = None,
         defi_mode: Optional[str] = None,
         on_unknown: Optional[str] = None,
         report_file: Optional[str] = None,
@@ -739,7 +739,6 @@ class InputPlugin(AbstractInputPlugin):
 
         self.__fiat_currency: Optional[str] = fiat_currency.upper() if fiat_currency else None
         self.__asset_map: Dict[str, str] = self._load_mapping(asset_map_file, "asset map")
-        self.__account_map: Dict[str, str] = self._load_mapping(account_map_file, "account map")
 
         self.__defi_mode: str = (defi_mode or "synthetic").lower()
         if self.__defi_mode not in {"synthetic", "skip"}:
@@ -1038,22 +1037,11 @@ class InputPlugin(AbstractInputPlugin):
         raise RP2RuntimeError(f"Could not resolve asset for rotki event: {event.raw_data}")
 
     def _resolve_exchange(self, event: _RotkiEvent) -> str:
-        label: str = event.location_label
-        location: str = event.location
-        # Chain-qualified keys come first so that the same address on two
-        # blockchains can be mapped to two distinct accounts.
-        for key in (f"{location}:{label}", label, location):
-            if key and key in self.__account_map:
-                return self.__account_map[key]
-        friendly: Optional[str] = _KNOWN_CEX.get(location.lower())
-        if friendly is not None:
-            return label or friendly
-        friendly_location: str = location.replace("_", " ").replace("-", " ").title() or "Rotki"
-        if label:
-            # On-chain activity: keep the address/label distinct per chain so
-            # that a bridge between two chains does not look like a self-move.
-            return f"{friendly_location}: {label}"
-        return friendly_location
+        if event.location_label:
+            return event.location_label
+        if event.location:
+            return event.location
+        return "Rotki"
 
     def _is_fiat(self, event: _RotkiEvent) -> bool:
         symbol: str = (event.asset_symbol or event.asset).upper()
@@ -1535,6 +1523,7 @@ class InputPlugin(AbstractInputPlugin):
                 amount=amount,
                 fee=fee,
                 exchange=self._resolve_exchange(event),
+                location=event.location,
                 holder=self.account_holder,
                 spot_price=spot_price,
                 notes=self._notes(event),
@@ -1607,7 +1596,11 @@ class InputPlugin(AbstractInputPlugin):
         if out_item.asset != in_item.asset:
             return 0
         if out_item.exchange == in_item.exchange:
-            return 0
+            # Account names are taken verbatim from rotki, so the same label can
+            # appear on multiple chains. A bridge between two such accounts must
+            # still pair even though the DaLI exchange names are identical.
+            if not (out_item.kind == _PENDING_KIND_BRIDGE and in_item.kind == _PENDING_KIND_BRIDGE and out_item.location != in_item.location):
+                return 0
         if abs((in_item.timestamp - out_item.timestamp).total_seconds()) > self.__pairing_window.total_seconds():
             return 0
 
